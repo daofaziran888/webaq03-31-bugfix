@@ -9,6 +9,7 @@
 
 import { allRows, listRows, saveRows } from '@/data/local-store'
 import type { EntryRow } from '@/data/types'
+import { parseDateValue } from './date-utils'
 
 // =====================================================
 // 类型定义
@@ -284,28 +285,61 @@ export function checkBlankExceedance(): CrossFlowCheck[] {
 }
 
 /**
- * 7. 标准溶液浓度过期触发质控样复核
- * solution 配制日期 > 90 天视为过期，触发 qc 复核
+ * 7. 标准溶液浓度有效期检查
+ * - 已填写配制日期且距今 > 90 天：当前已过期，触发 qc 复核；
+ * - 未填/无法识别配制日期：历史存量溶液不能证明有效期，必须判为异常（证据不全），
+ *   不能再静默跳过而让检查入口显示「全部通过」。
+ *   这类检查指向同一只旧瓶，由配制员补录实际配制日期、经办/复核在质控用液事项中核验。
  */
 export function checkSolutionExpiry(): CrossFlowCheck[] {
   const checks: CrossFlowCheck[] = []
-  const solutions = listRows('solution').filter((r) => r.status === '已确认')
+  // 缺日期的历史存量无论当前状态都要暴露；有日期的过期判断仍只看已确认溶液
+  const allSolutions = listRows('solution')
+  const confirmedSolutions = allSolutions.filter((r) => r.status === '已确认')
+  const qcs = listRows('qc')
   const now = today()
   const ms90Days = 90 * 24 * 60 * 60 * 1000
 
-  for (const s of solutions) {
-    const prepDate = parseDate(String(s['配制日期'] ?? ''))
-    if (!prepDate) continue
+  for (const s of allSolutions) {
+    const rawDate = String(s['配制日期'] ?? '').trim()
+    const prepDate = parseDateValue(rawDate)
+    const label = String(s['溶液名称'] ?? s['登记编号'] ?? `溶液#${s.id}`)
+    const no = String(s['登记编号'] ?? '')
+
+    if (!rawDate || !prepDate) {
+      // 修复 SOL-1：缺配制日期不得跳过，更不能算通过
+      checks.push({
+        id: `solution-evidence-missing-${s.id}`,
+        triggerModule: 'solution',
+        targetModule: 'qc',
+        type: '关联缺失',
+        summary: `标准溶液 ${label} 缺少配制日期，浓度有效期无法证明`,
+        detail: `历史存量溶液「${label}」（登记编号 ${no || `#${s.id}`}）未填写可识别的配制日期，无法证明其在质控用液当天处于 90 天有效期内，证据不全。请由配制员凭原始配制记录补录「实际配制日期」（补录当天不是配制日期）；补录被原复核席受理核验前，关联质控用液不得作为合格依据办理。已发生的质控读数仍保留，可在 /qc 原待核事项中继续办理。`,
+        ok: false,
+        triggerRowId: Number(s.id),
+        affectedRowIds: qcs
+          .filter((q) => {
+            const linkFields = ['所用溶液编号', '溶液编号', '标准溶液编号', '溶液登记编号', '所用溶液', '标准溶液', '溶液名称', '瓶号']
+            return linkFields.some((f) => {
+              const v = String(q[f] ?? '').trim()
+              return v && (v === String(s.id) || v === no || v === String(s['溶液名称'] ?? ''))
+            })
+          })
+          .map((q) => Number(q.id)),
+      })
+      continue
+    }
+
+    if (s.status !== '已确认') continue
     if (now.getTime() - prepDate.getTime() <= ms90Days) continue
 
-    const qcs = listRows('qc')
     checks.push({
       id: `solution-expiry-${s.id}`,
       triggerModule: 'solution',
       targetModule: 'qc',
       type: '异常触发',
-      summary: `标准溶液 ${s['溶液名称']} 配制已超过 90 天`,
-      detail: `标准溶液 ${s['溶液名称']}（配制日期 ${s['配制日期']}）已超过 90 天有效期，需对 ${qcs.length} 条质控样记录进行复核。`,
+      summary: `标准溶液 ${label} 配制已超过 90 天`,
+      detail: `标准溶液 ${label}（配制日期 ${rawDate}）已超过 90 天有效期，需对 ${qcs.length} 条质控样记录进行复核。注意：用液资格应按「用液当天」比对配制日期，而非仅按检查当天。`,
       ok: false,
       triggerRowId: Number(s.id),
       affectedRowIds: qcs.map((q) => Number(q.id)),

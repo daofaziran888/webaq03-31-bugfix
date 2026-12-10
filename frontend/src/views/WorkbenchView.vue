@@ -28,6 +28,9 @@
       </span>
     </p>
 
+    <SolutionDesk v-if="meta.key === 'solution'" />
+    <QcUsageDesk v-else-if="meta.key === 'qc'" />
+
     <form class="filter-bar" @submit.prevent="reload">
       <label v-for="field in filterFields" :key="field" class="filter-item">
         <span>{{ field }}</span>
@@ -46,10 +49,38 @@
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
-          <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
+        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)" :class="{ 'row-missing-evidence': meta.key === 'solution' && isMissingPrep(row) }">
+          <td v-for="column in meta.fields" :key="column">
+            <template v-if="meta.key === 'solution' && column === '配制日期'">
+              <span v-if="!isMissingPrep(row)" class="prep-date-value">{{ row[column] }}</span>
+              <span v-else class="evidence-missing-tag" data-testid="missing-date-tag">
+                {{ String(row[column] ?? '').trim() ? '配制日期无效' : '缺少配制日期' }}
+              </span>
+            </template>
+            <template v-else>{{ row[column] ?? '—' }}</template>
+          </td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
+            <button
+              v-if="meta.key === 'solution' && isMissingPrep(row)"
+              class="link evidence-backfill-link"
+              type="button"
+              :data-testid="`backfill-${row.id}`"
+              aria-label="补录配制日期"
+              title="凭原始配制记录补录实际配制日期"
+              @click="openBackfill(Number(row.id))"
+            >
+              补录
+            </button>
+            <button
+              v-if="meta.key === 'qc'"
+              class="link usage-confirm-link"
+              type="button"
+              :data-testid="`usage-${row.id}`"
+              @click="openUsageCase(Number(row.id))"
+            >
+              用液确认
+            </button>
             <button
               v-for="action in meta.actions"
               :key="action"
@@ -173,7 +204,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 import {
   createEntry,
@@ -183,6 +214,7 @@ import {
   runAction as applyAction,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
+import { isPrepDateMissing } from '@/domain/date-utils'
 import {
   type CrossFlowAction,
   type CrossFlowResult,
@@ -190,6 +222,9 @@ import {
   getCrossFlowActions,
   runAllChecks,
 } from '@/domain/cross-module'
+import SolutionDesk from '@/components/SolutionDesk.vue'
+import QcUsageDesk from '@/components/QcUsageDesk.vue'
+import { openBackfill, openUsageCase } from '@/composables/desk-dialogs'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -201,6 +236,10 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+
+function isMissingPrep(row: EntryRow): boolean {
+  return isPrepDateMissing(row)
+}
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -302,5 +341,23 @@ async function reload() {
   }
 }
 
-onMounted(reload)
+function onEntriesChanged() {
+  void reload()
+}
+
+function onEvidenceChanged() {
+  // 补录/认领/交付会改写溶液或质控条目字段，表格需同步刷新
+  void reload()
+}
+
+onMounted(() => {
+  void reload()
+  window.addEventListener('lab:entries-changed', onEntriesChanged)
+  window.addEventListener('lab:solution-evidence-changed', onEvidenceChanged)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('lab:entries-changed', onEntriesChanged)
+  window.removeEventListener('lab:solution-evidence-changed', onEvidenceChanged)
+})
 </script>
